@@ -64,7 +64,7 @@ test "confirmed cascade: parent fails first, child next snapshot" {
   let mut saw_confirmed = false
   for i = 0; i < report.links.length(); i = i + 1 {
     if report.links[i].confidence ==
-      @modelprocfs.CausalConfidence::ConfirmedCascade {
+      @modelprocfs.CausalConfidence::PlausibleCascade {
       saw_confirmed = true
       assert_eq(report.links[i].parent.pid, 10)
       assert_eq(report.links[i].child.pid, 11)
@@ -268,5 +268,5 @@ test "narrative groups by confidence" {
   let s3 = @modelprocfs.ProcFSSnapshot::new(captured_at="T3", tree)
   let report = @modelprocfs.backtrack_timeseries([s1, s2, s3])
   let text = report.narrative()
-  assert_true(text.contains("CONFIRMED CASCADES"))
+  assert_true(text.contains("PLAUSIBLE CASCADE"))
 }

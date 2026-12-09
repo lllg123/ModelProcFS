@@ -1,17 +1,23 @@
 ///|
-/// The degree of confidence in a causal attribution.
+/// Exclusion-based confidence levels from multi-snapshot temporal analysis.
+///
+/// **Key design**: We never assert positive causality. Coarse-grained snapshots
+/// cannot resolve sub-interval event ordering. Instead we report which causal
+/// hypotheses can be *excluded* and which remain *plausible*.
 #derive(Debug, Eq)
 pub(all) enum CausalConfidence {
-  /// Parent failed in snapshot t_i, child failed in t_j where j > i.
-  /// Temporal ordering is confirmed by multi-snapshot evidence.
-  ConfirmedCascade
-  /// Parent and child both failed within the same pairwise interval.
-  /// Could be external cause (OOM killer, SIGKILL broadcast), cannot
-  /// distinguish cascade from coincidence without more snapshots.
+  /// Parent and child both failed within the same inter-snapshot window.
+  /// Cascade indistinguishable from shared external cause (OOM killer,
+  /// SIGKILL broadcast, cgroup freeze). Finer-grain sampling required.
   SameWindow
-  /// Parent and child both failed but across disjoint time windows
-  /// or in reverse temporal order — no causal link.
-  Independent
+  /// Parent failed earlier, child later across observable snapshot
+  /// boundaries. Cascade *cannot be ruled out* by available data, but
+  /// also not confirmed: independent failure + timing coincidence
+  /// cannot be excluded. Label: "plausible cascade, verify with logs".
+  PlausibleCascade
+  /// Child failed while parent remained healthy throughout all snapshots,
+  /// or child failed before parent — cascade can be excluded.
+  Excluded
 }
 
 ///|
@@ -40,12 +46,12 @@ pub(all) struct CausalLink {
 }
 
 ///|
-/// Result of time-series causal analysis across ≥ 2 snapshots.
+/// Result of time-series exclusion analysis across ≥ 2 snapshots.
 #derive(Debug, Eq)
 pub(all) struct CausalReport {
   snapshots : Array[String]
   links : Array[CausalLink]
-  /// Processes that failed but have no failed parent in any snapshot.
+  /// Processes that failed with no failed ancestor in any snapshot.
   isolated : Array[ProcessEvent]
 }
 
@@ -103,8 +109,6 @@ fn first_absent_at(
 }
 
 ///|
-
-///|
 /// Returns the earliest failure indicator: exit time or terminal-state time.
 /// Returns -1 when neither is set (process never failed).
 fn fail_time(terminal_time : Int32, exit_time : Int32) -> Int32 {
@@ -147,29 +151,35 @@ fn find_parent(
 }
 
 ///|
-/// Time-series causal analysis across ≥ 2 consecutive snapshots.
+/// Exclusion-based temporal analysis across ≥ 2 consecutive snapshots.
 ///
-/// **Algorithm (temporal ordering):**
+/// **Algorithm (exclusion logic, never positive causality):**
 /// 1. Track each process across all snapshots. Record the snapshot index
 ///    where it first enters Zombie/Dead or first disappears.
-/// 2. For each pair (parent, child) linked by ppid in any snapshot:
-///    a. If parent fails at snapshot t_i and child fails at t_j where
-///       j > i → `ConfirmedCascade` (parent failed first in observable time).
-///    b. If both fail at the same snapshot index (t_i == t_j) →
-///       `SameWindow` — could be external cause (OOM killer), cannot
-///       attribute to cascade without finer-grained evidence.
-///    c. If child fails before parent → `Independent`.
-/// 3. Processes with no failed parent are classified as `isolated`.
+/// 2. For each (parent, child) pair linked by ppid:
+///    a. Both fail in same inter-snapshot interval → `SameWindow`.
+///       Every competing hypothesis (cascade, OOM, independent) remains
+///       live. No causal claim is made.
+///    b. Parent fails at t_i, child at t_j where j > i →
+///       `PlausibleCascade`. Temporal ordering is consistent with
+///       cascade but also consistent with independent failure
+///       (parent exits gracefully between T_{i-1} and T_i, child
+///       crashes between T_{j-1} and T_j for unrelated reasons).
+///       Recommend finer-grain sampling or log correlation.
+///    c. Child failed while parent stayed healthy throughout, or
+///       child failed before parent → `Excluded`. Cascade is
+///       ruled out by temporal evidence.
+/// 3. Processes with no failed ancestor are `isolated`.
 ///
 /// **Input:** Array of snapshots in temporal order (≥ 2).
 ///
-/// **Example (Confirmed):**
-///   T1: parent(R) child(R)   T2: parent(Z) child(R)   T3: parent(Z) child(Z)
-///   → parent failed at index 1, child at index 2 → ConfirmedCascade
-///
 /// **Example (SameWindow):**
 ///   T1: parent(R) child(R)   T2: parent(Z) child(Z)
-///   → both failed at index 1, cannot distinguish cascade from OOM kill
+///   → both failed in [T1,T2) → SameWindow
+///
+/// **Example (PlausibleCascade):**
+///   T1: parent(R) child(R)   T2: parent(Z) child(R)   T3: parent(Z) child(Z)
+///   → parent failed in [T1,T2), child in [T2,T3) → PlausibleCascade
 pub fn backtrack_timeseries(snapshots : Array[ProcFSSnapshot]) -> CausalReport {
   let n = snapshots.length()
   let links : Array[CausalLink] = []
@@ -179,14 +189,11 @@ pub fn backtrack_timeseries(snapshots : Array[ProcFSSnapshot]) -> CausalReport {
   // Phase 1: For each snapshot, examine all parent-child pairs
   for si = 0; si < n; si = si + 1 {
     let snap = snapshots[si]
-    // Check each process in this snapshot as a potential parent
     for pi = 0; pi < snap.processes.length(); pi = pi + 1 {
       let parent = snap.processes[pi]
-      // Find children of this parent
       let kids = find_children(snap, parent.identity())
       for ki = 0; ki < kids.length(); ki = ki + 1 {
         let child_id = kids[ki]
-        // Skip already-seen pairs
         let mut already = false
         let pair_key = (parent.identity(), child_id)
         for pk = 0; pk < seen_pair.length(); pk = pk + 1 {
@@ -200,7 +207,6 @@ pub fn backtrack_timeseries(snapshots : Array[ProcFSSnapshot]) -> CausalReport {
         }
         seen_pair.push(pair_key)
 
-        // Find parent's failure time (earliest of exit or terminal state)
         let parent_fail = first_snapshot_where(
           snapshots,
           parent.identity(),
@@ -212,23 +218,26 @@ pub fn backtrack_timeseries(snapshots : Array[ProcFSSnapshot]) -> CausalReport {
           continue
         }
 
-        // Find child's failure time
         let child_fail = first_snapshot_where(snapshots, child_id, is_terminal)
         let child_exit = first_absent_at(snapshots, child_id)
         let child_fail_time = fail_time(child_fail, child_exit)
         if child_fail_time < 0 {
-          // Child never failed — skip
           continue
         }
 
-        // Determine confidence
-        let confidence = if child_fail_time > parent_fail_time {
-          ConfirmedCascade
-        } else if child_fail_time == parent_fail_time {
+        // EXCLUSION LOGIC:
+        let confidence = if child_fail_time == parent_fail_time {
+          // Same window: cannot exclude any hypothesis
           SameWindow
+        } else if child_fail_time > parent_fail_time {
+          // Parent observed failing earlier. Consistent with cascade,
+          // but also consistent with independent events separated
+          // by sub-interval timing. Do NOT assert causality.
+          PlausibleCascade
         } else {
-          // child_fail_time < parent_fail_time — reverse order
-          Independent
+          // child_fail_time < parent_fail_time
+          // Child failed before parent: cascade EXCLUDED
+          Excluded
         }
 
         let parent_event = build_evt(
@@ -239,15 +248,13 @@ pub fn backtrack_timeseries(snapshots : Array[ProcFSSnapshot]) -> CausalReport {
         let child_event = build_evt(child_id, snapshots, child_fail_time)
         links.push({ parent: parent_event, child: child_event, confidence, })
 
-        // Mark both as accounted
         accounted_ids.push(parent.identity())
         accounted_ids.push(child_id)
       }
     }
   }
 
-  // Phase 2: Find isolated failures — processes that failed but have
-  // no parent-child link
+  // Phase 2: Find isolated failures
   let isolated : Array[ProcessEvent] = []
   for si = 0; si < n; si = si + 1 {
     let snap = snapshots[si]
@@ -259,7 +266,6 @@ pub fn backtrack_timeseries(snapshots : Array[ProcFSSnapshot]) -> CausalReport {
       if fail_t < 0 {
         continue
       }
-      // Check if already in a link
       let mut in_link = false
       for ai = 0; ai < accounted_ids.length(); ai = ai + 1 {
         if accounted_ids[ai].same_instance(p.identity()) {
@@ -276,20 +282,15 @@ pub fn backtrack_timeseries(snapshots : Array[ProcFSSnapshot]) -> CausalReport {
           let parent_exit = first_absent_at(snapshots, pid)
           let pfail_time = fail_time(parent_fail, parent_exit)
           if pfail_time < 0 {
-            // Parent healthy — child failed independently
             isolated.push(build_evt(p.identity(), snapshots, fail_t))
           }
-          // If parent also failed, it will be caught in a link — skip
         }
-        None =>
-          // No parent found — orphan at system level
-          isolated.push(build_evt(p.identity(), snapshots, fail_t))
+        None => isolated.push(build_evt(p.identity(), snapshots, fail_t))
       }
       accounted_ids.push(p.identity())
     }
   }
 
-  // Collect snapshot timestamps
   let snap_names : Array[String] = []
   for si = 0; si < n; si = si + 1 {
     snap_names.push(snapshots[si].captured_at)
@@ -299,13 +300,11 @@ pub fn backtrack_timeseries(snapshots : Array[ProcFSSnapshot]) -> CausalReport {
 }
 
 ///|
-/// Builds a ProcessEvent for a process that failed at the given snapshot index.
 fn build_evt(
   identity : ProcessIdentity,
   snapshots : Array[ProcFSSnapshot],
   fail_time : Int32,
 ) -> ProcessEvent {
-  // Get from_state from the snapshot before failure, or the first available
   let mut from_state = ProcessState::Running
   let mut to_state = ProcessState::Dead
   let mut exited = false
@@ -313,7 +312,6 @@ fn build_evt(
   let mut name = "?"
   let mut ppid = 0
 
-  // Look at the snapshot at fail_time to determine what happened
   if fail_time < snapshots.length() {
     let procs = snapshots[fail_time].processes
     let mut found = false
@@ -327,9 +325,7 @@ fn build_evt(
       }
     }
     if !found {
-      // Process exited (absent from this snapshot)
       exited = true
-      // Get info from previous snapshot
       if fail_time > 0 {
         let prev = snapshots[fail_time - 1]
         for i = 0; i < prev.processes.length(); i = i + 1 {
@@ -343,7 +339,6 @@ fn build_evt(
     }
   }
 
-  // Determine from_state from the snapshot before failure
   if !exited && fail_time > 0 {
     let prev = snapshots[fail_time - 1]
     for i = 0; i < prev.processes.length(); i = i + 1 {
@@ -377,22 +372,23 @@ pub fn CausalReport::narrative(self : CausalReport) -> String {
     return join_forensics_lines(lines)
   }
 
-  // Group links by confidence
-  let confirmed : Array[CausalLink] = []
+  let plausible : Array[CausalLink] = []
   let same_win : Array[CausalLink] = []
-  let indep : Array[CausalLink] = []
+  let excl : Array[CausalLink] = []
   for i = 0; i < self.links.length(); i = i + 1 {
     match self.links[i].confidence {
-      ConfirmedCascade => confirmed.push(self.links[i])
+      PlausibleCascade => plausible.push(self.links[i])
       SameWindow => same_win.push(self.links[i])
-      Independent => indep.push(self.links[i])
+      Excluded => excl.push(self.links[i])
     }
   }
 
-  if confirmed.length() > 0 {
-    lines.push("  CONFIRMED CASCADES:")
-    for i = 0; i < confirmed.length(); i = i + 1 {
-      let l = confirmed[i]
+  if plausible.length() > 0 {
+    lines.push(
+      "  PLAUSIBLE CASCADE (consistent with cascade; cannot exclude independent failure):",
+    )
+    for i = 0; i < plausible.length(); i = i + 1 {
+      let l = plausible[i]
       lines.push(
         "    pid \{l.parent.pid}(\{l.parent.name}) \{l.parent.from_state.label()}→\{l.parent.to_state.label()} @t=\{l.parent.first_failure_at}",
       )
@@ -403,7 +399,9 @@ pub fn CausalReport::narrative(self : CausalReport) -> String {
   }
 
   if same_win.length() > 0 {
-    lines.push("  SAME-WINDOW (indistinguishable from external cause):")
+    lines.push(
+      "  SAME-WINDOW (cascade indistinguishable from shared external cause):",
+    )
     for i = 0; i < same_win.length(); i = i + 1 {
       let l = same_win[i]
       lines.push(
@@ -412,10 +410,10 @@ pub fn CausalReport::narrative(self : CausalReport) -> String {
     }
   }
 
-  if indep.length() > 0 {
-    lines.push("  INDEPENDENT (no temporal ordering):")
-    for i = 0; i < indep.length(); i = i + 1 {
-      let l = indep[i]
+  if excl.length() > 0 {
+    lines.push("  EXCLUDED (cascade ruled out by temporal evidence):")
+    for i = 0; i < excl.length(); i = i + 1 {
+      let l = excl[i]
       lines.push(
         "    pid \{l.parent.pid}(\{l.parent.name}) @t=\{l.parent.first_failure_at}, pid \{l.child.pid}(\{l.child.name}) @t=\{l.child.first_failure_at}",
       )
@@ -423,7 +421,7 @@ pub fn CausalReport::narrative(self : CausalReport) -> String {
   }
 
   if self.isolated.length() > 0 {
-    lines.push("  ISOLATED (no failed parent):")
+    lines.push("  ISOLATED (no failed ancestor):")
     for i = 0; i < self.isolated.length(); i = i + 1 {
       let e = self.isolated[i]
       lines.push(
