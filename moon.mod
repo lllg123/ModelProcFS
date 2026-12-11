@@ -23,7 +23,7 @@ keywords = [ "procfs", "process", "forensics", "analysis", "linux" ]
 
 preferred_target = "wasm"
 
-description = "A typed model of the Linux /proc filesystem for programmatic access and forensic analysis"
+description = "Exclusion-based temporal analysis for Linux /proc process snapshots with process identity model"
 
 import {
 }

@@ -1,37 +1,54 @@
 # ModelProcFS
 
-> Linux `/proc` 进程快照的因果推理引擎 — MoonBit 实现
+> Linux `/proc` 进程快照的排除法时序分析引擎 — MoonBit 实现
 
 [![CI](https://github.com/lllg123/modelprocfs/actions/workflows/ci.yml/badge.svg)](https://github.com/lllg123/modelprocfs/actions/workflows/ci.yml)
 
-ModelProcFS 的核心区分点是**因果回溯引擎**：从两个跨时 `/proc` 快照中，通过进程家族拓扑（ppid→children）、身份匹配（pid+start_ticks）和状态机规则，**自动推导级联故障链**——区分"根因进程"与"被累及的孤立子进程"。
+ModelProcFS 将 Linux `/proc` 进程数据抽象为强类型模型，核心区分点是**排除法时序分析引擎**：对多个连续快照中父子进程的失败时序进行三级裁决（SameWindow / PlausibleCascade / Excluded），不做正向因果断言，仅报告哪些假说可被排除、哪些不能被排除。
 
-## 因果回溯示例
-
-```
-T1: init(R) ─fork→ worker(R) ─fork→ helper(R)
-T2: init(R) ─fork→ worker(Z) ─fork→ helper(Z)   ← 两个 Zombie，谁是根因？
-```
-
-简单 diff 输出两个独立事件。`backtrack()` 执行多步推理：
-
-1. 构建 ppid→children 家族树
-2. 自底向上：helper→查父进程 worker 是否也失败→是→继续→worker→查 init→init 健康→**停止**
-3. 结论：**worker 是根因，helper 是级联受害者**
-
-```moonbit
-let report = @modelprocfs.backtrack(t1_snapshot, t2_snapshot)
-println(report.narrative())
-// ROOT CAUSE: pid 99 (worker) R→Z
-//   ↳ CASCADE: pid 100 (helper) R→Z [orphaned]
-```
-
-## 安装与快速开始
+## 安装
 
 ```
 moon add lllg123/modelprocfs
+```
+
+## 快速开始
+
+```moonbit
+let tree = @modelprocfs.ProcTree::new()
+tree.add_process(@modelprocfs.Process::new(
+  pid=1, ppid=0, name="systemd", state=@modelprocfs.ProcessState::Sleeping,
+  threads=1, vm_size_kb=102400, vm_rss_kb=8192,
+))
+let text = @modelprocfs.serialize_status(
+  tree.query(@modelprocfs.ProcessFilter::new())[0]
+)
+```
+
+```
 moon run cmd/main
 ```
+
+## 核心推理：排除法时序分析
+
+```
+T1: parent(R) child(R)   T2: parent(Z) child(R)   T3: parent(Z) child(Z)
+```
+
+`backtrack_timeseries()` 在多快照间追踪每对父子进程的首次失败时刻：
+
+```moonbit
+let s1 = @modelprocfs.ProcFSSnapshot::new(captured_at="T1", tree)
+// ... modify tree for T2, T3 ...
+let report = @modelprocfs.backtrack_timeseries([s1, s2, s3])
+println(report.narrative())
+// PLAUSIBLE CASCADE: pid 10 parent R→Z @t=1 → pid 11 child R→Z @t=2
+```
+
+输出三级裁决：
+- **SameWindow** — 父子在同一快照间隔内失败，级联与外因无法区分
+- **PlausibleCascade** — 父子先后跨窗口失败，与级联一致但不排除独立事件
+- **Excluded** — 子失败而父健康，或子先于父失败，级联被排除
 
 ## 模块
 
@@ -42,8 +59,18 @@ moon run cmd/main
 | `node.mbt` / `tree.mbt` | ProcFS 文件树、进程增删/路径解析/查询过滤 |
 | `serialize_*.mbt` / `parser.mbt` | /proc 文本格式双向转换，往返测试 |
 | `snapshot.mbt` | 身份感知 `diff_snapshots()`、PID 复用检测 |
-| **`forensics.mbt`** | **排除法时序分析：SameWindow / PlausibleCascade / Excluded 三级裁决** |
+| **`forensics.mbt`** | **排除法时序分析：SameWindow / PlausibleCascade / Excluded** |
 | `detect.mbt` | 状态机违规、单调内存泄漏、僵尸进程超时 |
 | `aggregation.mbt` | `SystemStats` 聚合统计 |
 
-## 许可
+## 构建与测试
+
+```bash
+moon check --target all --deny-warn
+moon test --target all --deny-warn
+moon fmt
+```
+
+## 许可证
+
+Apache-2.0
