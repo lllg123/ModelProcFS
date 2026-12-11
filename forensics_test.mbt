@@ -144,9 +144,9 @@ test "same window: parent and child fail in same pairwise interval" {
 }
 
 ///|
-test "independent: child exits but parent stays healthy" {
-  // T1: both Running
-  // T2: child exited, parent still Running → child failed independently
+test "excluded: child exits but parent stays healthy" {
+  // T1: both Running. T2: child exited, parent still Running.
+  // → child failed, parent healthy → cascade EXCLUDED
   let tree = @modelprocfs.ProcTree::new()
   tree.add_process(
     @modelprocfs.Process::new(
@@ -177,14 +177,15 @@ test "independent: child exits but parent stays healthy" {
   let s2 = @modelprocfs.ProcFSSnapshot::new(captured_at="T2", tree)
 
   let report = @modelprocfs.backtrack_timeseries([s1, s2])
-  assert_true(report.isolated.length() > 0)
-  let mut saw_child = false
-  for i = 0; i < report.isolated.length(); i = i + 1 {
-    if report.isolated[i].pid == 31 {
-      saw_child = true
+  // Child failed (exited), parent healthy → Excluded link
+  let mut saw_excluded = false
+  for i = 0; i < report.links.length(); i = i + 1 {
+    if report.links[i].confidence == @modelprocfs.CausalConfidence::Excluded &&
+      report.links[i].child.pid == 31 {
+      saw_excluded = true
     }
   }
-  assert_true(saw_child)
+  assert_true(saw_excluded)
 }
 
 ///|
