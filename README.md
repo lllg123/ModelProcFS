@@ -37,15 +37,13 @@ moon run cmd/main
 
 | 模块 | 功能 |
 |------|------|
-| `model.mbt` | `Process`（8 状态）、`ProcessIdentity(pid, start_ticks)` |
+| `model.mbt` | `Process`（8 状态）、`ProcessIdentity(pid, start_ticks)` — PID 复用检测 |
 | `fd.mbt` / `memory.mbt` | `FdType`（9 种）、`FileDescriptor`、`MemPerms`、`MemoryMap` |
-| `node.mbt` / `tree.mbt` | ProcFS 文件树、进程增删/路径解析 |
-| `serialize_*.mbt` / `parser.mbt` | /proc 文本格式双向转换 |
-| `query.mbt` / `snapshot.mbt` | 过滤器、身份感知 diff |
-| **`forensics.mbt`** | **因果回溯：ppid 拓扑推导级联故障链** |
-| `detect.mbt` | 状态机违规、单调泄漏、僵尸超时 |
-| `aggregation.mbt` | `SystemStats` 聚合 |
+| `node.mbt` / `tree.mbt` | ProcFS 文件树、进程增删/路径解析/查询过滤 |
+| `serialize_*.mbt` / `parser.mbt` | /proc 文本格式双向转换，往返测试 |
+| `snapshot.mbt` | 身份感知 `diff_snapshots()`、PID 复用检测 |
+| **`forensics.mbt`** | **排除法时序分析：SameWindow / PlausibleCascade / Excluded 三级裁决** |
+| `detect.mbt` | 状态机违规、单调内存泄漏、僵尸进程超时 |
+| `aggregation.mbt` | `SystemStats` 聚合统计 |
 
-## 许可证
-
-Apache-2.0
+## 许可

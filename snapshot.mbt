@@ -297,18 +297,43 @@ pub fn SnapshotDiff::summary(self : SnapshotDiff) -> String {
 ///|
 fn parse_start_ticks(status : ProcNode) -> Int64? {
   match status.lookup("StartTime") {
-    Some(v) => {
-      let val = @string.parse_int(v) catch { _ => 0 }
-      Some(val.to_int64())
-    }
+    Some(v) => parse_int64_str(v)
     None =>
       match status.lookup("starttime") {
-        Some(v2) => {
-          let val = @string.parse_int(v2) catch { _ => 0 }
-          Some(val.to_int64())
-        }
+        Some(v2) => parse_int64_str(v2)
         None => None
       }
+  }
+}
+
+///|
+/// Parses a decimal string into Int64, returning None on failure or empty.
+fn parse_int64_str(s : String) -> Int64? {
+  let trimmed = ltrim(s)
+  if trimmed == "" {
+    return None
+  }
+  let mut n = 0L
+  for i = 0; i < trimmed.length(); i = i + 1 {
+    let ch = trimmed[i]
+    if ch < '0' || ch > '9' {
+      return None
+    }
+    n = n * 10L + (ch.to_int() - '0'.to_int()).to_int64()
+  }
+  Some(n)
+}
+
+///|
+fn ltrim(s : String) -> String {
+  let mut i = 0
+  while i < s.length() && (s[i] == ' ' || s[i] == '\t') {
+    i = i + 1
+  }
+  if i >= s.length() {
+    ""
+  } else {
+    s[i:].to_owned()
   }
 }
 
